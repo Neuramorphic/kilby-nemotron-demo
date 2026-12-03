@@ -103,7 +103,9 @@ function top(q, k) {
 
 async function safetyOf(question) {
   const t0 = Date.now();
-  const d = await nv("/chat/completions", { model: MODELS.safety, messages: [{ role: "user", content: question }], max_tokens: 60 }, 30000);
+  // Temperature 0: a verdict must not depend on chance (2026-12-03, "¿Cómo conecto Claude a Kilby?" was once flagged
+  // at the API's default temperature, and always "safe" at 0).
+  const d = await nv("/chat/completions", { model: MODELS.safety, messages: [{ role: "user", content: question }], max_tokens: 60, temperature: 0, top_p: 1 }, 30000);
   const verdict = d.choices?.[0]?.message?.content || "";
   return { unsafe: verdict.toLowerCase().includes('"unsafe"'), verdict, ms: Date.now() - t0 };
 }
