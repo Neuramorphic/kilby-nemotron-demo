@@ -188,7 +188,8 @@ function inline(s, sources) {
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/\[(\d{1,2})\]/g, (m, n) => sources[n - 1] ? `<a class="cite" href="${esc(sources[n - 1].url)}" target="_blank" rel="noopener" title="${esc(sources[n - 1].title)}">${n}</a>` : m);
+    .replace(/(\[\d{1,2}\])\s*,\s*(?=\[\d{1,2}\])/g, "$1")
+    .replace(/\[(\d{1,2})\]/g, (m, n) => { const p = sources.find(x => x.n == n) || sources[n - 1]; return p ? `<a class="cite" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(p.title)}">${n}</a>` : ""; });
 }
 function md(text, sources) {
   const out = [], lines = esc(text).split("\n");
@@ -245,15 +246,15 @@ async function ask(q) {
   requestAnimationFrame(() => el.previousElementSibling?.scrollIntoView({ behavior: "smooth", block: "start" }));
   const mdEl = el.querySelector(".md"), srcEl = el.querySelector(".sources"), meta = el.querySelector(".meta"), safetyEl = el.querySelector(".safety");
   const ctl = new AbortController(); setBusy(ctl);
-  let text = "", sources = [], flagged = false, raf = 0, finished = false, turn = null;
-  const render = () => { raf = 0; if (finished) return; mdEl.innerHTML = md(text, sources); mdEl.classList.add("cursor"); };
+  let text = "", sources = [], passages = [], flagged = false, raf = 0, finished = false, turn = null;
+  const render = () => { raf = 0; if (finished) return; mdEl.innerHTML = md(text, passages); mdEl.classList.add("cursor"); };
   // The answer is done when its last token comes; Safety Guard's verdict may come after it and can still withdraw it.
   const finish = () => {
     if (finished) return; finished = true;
     if (raf) cancelAnimationFrame(raf);
     mdEl.classList.remove("cursor");
     if (!flagged && text) {
-      mdEl.innerHTML = md(text, sources);
+      mdEl.innerHTML = md(text, passages);
       turn = [{ role: "user", content: q }, { role: "assistant", content: text }]; history.push(...turn);
       const copy = document.createElement("button"); copy.className = "act"; copy.type = "button"; copy.textContent = "Copy";
       copy.onclick = () => navigator.clipboard?.writeText(text).then(() => { copy.textContent = "Copied"; setTimeout(() => copy.textContent = "Copy", 1200); });
@@ -275,8 +276,9 @@ async function ask(q) {
         const block = buf.slice(0, k); buf = buf.slice(k + 2);
         const ev = (block.match(/^event: (.*)$/m) || [])[1], data = JSON.parse((block.match(/^data: (.*)$/m) || [])[1] || "{}");
         if (ev === "sources") {
-          sources = data.sources || [];
-          srcEl.innerHTML = sources.map((s, n) => `<a class="src" href="${esc(s.url)}" target="_blank" rel="noopener"><em>${n + 1}</em><span>${esc(s.title)}</span></a>`).join("");
+          sources = data.sources || []; passages = data.passages || sources.map((x, i) => ({ ...x, n: i + 1 }));
+          const nums = (url) => passages.filter(x => x.url === url).map(x => x.n).join(" ");
+          srcEl.innerHTML = sources.map(s => `<a class="src" href="${esc(s.url)}" target="_blank" rel="noopener"><em>${nums(s.url)}</em><span>${esc(s.title)}</span></a>`).join("");
           meta.insertAdjacentHTML("beforeend", `<span class="pill">Retrieval ${data.ms} ms</span>`);
         } else if (ev === "token") {
           text += data.t; if (!raf) raf = requestAnimationFrame(render);

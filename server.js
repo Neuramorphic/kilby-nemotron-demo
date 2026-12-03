@@ -159,7 +159,8 @@ async function answerOf(question, t1) {
 const SYSTEM =
   "You answer questions about Kilby, a platform to run web services, workers, cron jobs and Postgres databases. " +
   "Use only the documentation passages given. Be concise and concrete, and use short Markdown (lists, `code`) when it helps. " +
-  "If the passages do not answer, say so. Answer in the language of the question. Cite passages as [1], [2].";
+  "If the passages do not answer, say so. Answer in the language of the question. " +
+  "Cite a passage right after the sentence it supports, as [1] or [2][3]; never list citations together at the end.";
 
 function cleanHistory(h) {
   if (!Array.isArray(h)) return [];
@@ -201,7 +202,8 @@ async function chatStream(req, res, question, history) {
     const t1 = Date.now();
     const seen = new Set();
     const sources = hits.map((h) => ({ title: h.c.title, url: h.c.url })).filter((x) => !seen.has(x.url) && seen.add(x.url));
-    send("sources", { sources, ms: t1 - t0 });
+    // passages are numbered as the model sees them ([1] to [5]); sources are the distinct pages among them.
+    send("sources", { sources, passages: hits.map((h, i) => ({ n: i + 1, title: h.c.title, url: h.c.url })), ms: t1 - t0 });
     const context = hits.map((h, i) => `[${i + 1}] ${h.c.title} (${h.c.url})\n${h.c.text}`).join("\n\n");
     const r = await fetch(API + "/chat/completions", {
       method: "POST",
