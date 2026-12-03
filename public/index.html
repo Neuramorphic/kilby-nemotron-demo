@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Kilby Docs Agent · NVIDIA Nemotron</title>
-<meta name="description" content="Ask anything about Kilby. Answers stream from NVIDIA Nemotron models, served from a Kilby web service.">
+<title>{{SUBJECT}} Docs Agent · NVIDIA Nemotron</title>
+<meta name="description" content="Ask anything about {{SUBJECT}}. Answers stream from NVIDIA Nemotron models, served from a Kilby web service.">
 <style>
   :root {
     --bg:#fafaf7; --panel:#ffffff; --ink:#0b0b0a; --muted:#6c6c66; --line:#e7e7e1; --soft:#f2f2ed;
@@ -99,6 +99,10 @@
   .send:disabled { opacity:.35; cursor:default; }
   .note { max-width:860px; margin:8px auto 0; text-align:center; font-size:11.5px; color:var(--muted); }
   .note a { color:var(--muted); }
+  .state { font-size:13px; color:var(--muted); margin-top:18px; }
+  .letter { color:#fff; font-weight:750; font-size:15px; letter-spacing:-.02em; }
+  .hero .mark .letter { font-size:26px; }
+  .logo.plain { letter-spacing:-.02em; }
   @media (max-width:560px) {
     .title, .nv .full { display:none; }
     .bar { gap:8px; padding:10px 12px; }
@@ -111,7 +115,7 @@
 <body>
 <header>
   <div class="bar">
-    <a class="logo" href="https://onkilby.com" target="_blank" rel="noopener">kilby<i></i></a>
+    <a class="logo" id="logo" href="https://onkilby.com" target="_blank" rel="noopener">kilby<i></i></a>
     <span class="title">Docs Agent</span>
     <span class="spacer"></span>
     <button class="nv" id="nvbtn" type="button" aria-expanded="false" aria-controls="models"><b></b><span class="full">NVIDIA&nbsp;</span>Nemotron</button>
@@ -127,26 +131,35 @@
 <main id="scroll">
   <div class="thread" id="thread" aria-live="polite">
     <div class="hero" id="hero">
-      <div class="mark"><svg viewBox="0 0 64 64"><path fill="#fff" d="M14 50V12h7v21l10-11h9L29 33l12 17h-8l-8-12-4 4v8z"/><rect fill="#B1E227" x="44" y="43" width="7" height="7"/></svg></div>
-      <h1>Ask anything about Kilby</h1>
+      <div class="mark" id="heromark"><svg viewBox="0 0 64 64"><path fill="#fff" d="M14 50V12h7v21l10-11h9L29 33l12 17h-8l-8-12-4 4v8z"/><rect fill="#B1E227" x="44" y="43" width="7" height="7"/></svg></div>
+      <h1>Ask anything about {{SUBJECT}}</h1>
       <p>Answers stream from its documentation, written by NVIDIA Nemotron models and served from a Kilby web service.</p>
       <div class="cards" id="cards"></div>
+      <p class="state" id="state" hidden></p>
     </div>
   </div>
 </main>
 <div class="composer">
   <form class="box" id="form">
-    <textarea id="q" rows="1" maxlength="500" placeholder="Ask anything about Kilby…" aria-label="Your question"></textarea>
+    <textarea id="q" rows="1" maxlength="500" placeholder="Ask anything about {{SUBJECT}}…" aria-label="Your question"></textarea>
     <button class="send" id="send" type="submit" aria-label="Send" disabled>
       <svg id="sendicon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
     </button>
   </form>
   <div class="note">Running on <a href="https://onkilby.com" target="_blank" rel="noopener">Kilby</a> · Powered by NVIDIA Nemotron · <a href="https://github.com/Neuramorphic/kilby-nemotron-demo" target="_blank" rel="noopener">Source</a> · Answers can be wrong: check the linked docs.</div>
 </div>
+<script>/*AGENT*/</script>
 <script>
 const $ = (id) => document.getElementById(id);
+const AGENT = window.AGENT || { subject: "Kilby", kilby: true, suggestions: [] };
 const thread = $("thread"), scroller = $("scroll"), input = $("q"), sendBtn = $("send");
-const KMARK = '<svg viewBox="0 0 64 64"><path fill="#fff" d="M14 50V12h7v21l10-11h9L29 33l12 17h-8l-8-12-4 4v8z"/><rect fill="#B1E227" x="44" y="43" width="7" height="7"/></svg>';
+const KILBY_MARK = '<svg viewBox="0 0 64 64"><path fill="#fff" d="M14 50V12h7v21l10-11h9L29 33l12 17h-8l-8-12-4 4v8z"/><rect fill="#B1E227" x="44" y="43" width="7" height="7"/></svg>';
+// Kilby's own agent wears Kilby's mark; anyone else's wears the first letter of its subject.
+const KMARK = AGENT.kilby ? KILBY_MARK : `<span class="letter">${esc(AGENT.subject.slice(0, 1).toUpperCase())}</span>`;
+if (!AGENT.kilby) {
+  const logo = $("logo"); logo.textContent = AGENT.subject; logo.removeAttribute("href"); logo.removeAttribute("target"); logo.classList.add("plain");
+  $("heromark").innerHTML = KMARK;
+}
 const SUGGEST = [
   ["Deploy from GitHub", "How do I deploy a Node app from GitHub?"],
   ["Pricing", "What does a Postgres database cost?"],
@@ -167,17 +180,35 @@ $("theme").onclick = () => {
 $("nvbtn").onclick = () => { const m = $("models"); const o = m.classList.toggle("open"); $("nvbtn").setAttribute("aria-expanded", o); };
 $("new").onclick = () => location.reload();
 
-for (const [t, q] of SUGGEST) {
-  const c = document.createElement("div"); c.className = "card"; c.tabIndex = 0;
-  c.innerHTML = `<b>${esc(t)}</b><span>${esc(q)}</span>`;
-  c.onclick = () => ask(q); c.onkeydown = (e) => { if (e.key === "Enter") ask(q); };
-  $("cards").appendChild(c);
+function cards(list) {
+  const box = $("cards"); if (!box || box.childElementCount) return;
+  for (const [t, q] of list) {
+    const c = document.createElement("div"); c.className = "card"; c.tabIndex = 0;
+    c.innerHTML = t ? `<b>${esc(t)}</b><span>${esc(q)}</span>` : `<b>${esc(q)}</b>`;
+    c.onclick = () => ask(q); c.onkeydown = (e) => { if (e.key === "Enter") ask(q); };
+    box.appendChild(c);
+  }
 }
-fetch("/api/info").then(r => r.json()).then(i => {
-  const names = { chat: "Answer", embed: "Retrieval", safety: "Safety" };
-  $("models").innerHTML = ["chat", "embed", "safety"].map(k => `<div class="model"><span>${names[k]}</span>${esc(i.models[k])}</div>`).join("") +
-    `<div class="model"><span>Index</span>${i.passages} passages of onkilby.com/docs</div>`;
-}).catch(() => {});
+if (AGENT.suggestions.length) cards(AGENT.suggestions.map(q => ["", q])); else if (AGENT.kilby) cards(SUGGEST);
+// The index is built when the service starts: until it is ready the page says how far it is, and asks again.
+function info() {
+  fetch("/api/info").then(r => r.json()).then(i => {
+    const names = { chat: "Answer", embed: "Retrieval", safety: "Safety" };
+    $("models").innerHTML = ["chat", "embed", "safety"].map(k => `<div class="model"><span>${names[k]}</span>${esc(i.models[k])}</div>`).join("") +
+      `<div class="model"><span>Index</span>${i.passages} passages of ${esc((i.docs || []).join(", "))}</div>`;
+    const st = $("state");
+    if (i.index === "ready") { if (st) st.hidden = true; cards((i.suggestions || []).map(q => ["", q])); return; }
+    const stuck = /failed|NVIDIA_API_KEY/.test(i.index);
+    if (st) {
+      st.hidden = false;
+      st.textContent = /NVIDIA_API_KEY/.test(i.index) ? "Set this service's NVIDIA_API_KEY variable to start."
+        : stuck ? "The documentation could not be read (" + i.index + "). Check DOCS_URL and the NVIDIA API key."
+        : "Reading the documentation: " + i.index + ".";
+    }
+    if (!stuck) setTimeout(info, 2000);
+  }).catch(() => setTimeout(info, 4000));
+}
+info();
 
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 

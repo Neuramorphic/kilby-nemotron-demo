@@ -1,6 +1,6 @@
-// Kilby Docs Agent: answers questions about Kilby from its documentation, with three NVIDIA Nemotron models.
-// Retrieval: Nemotron embeddings over https://onkilby.com/llms-full.txt. Answer: Nemotron Lightning. Input check:
-// Nemotron Safety Guard. No dependencies: Node's own http server and fetch.
+// Docs Agent: answers questions about a product from its documentation, with three NVIDIA Nemotron models.
+// Retrieval: Nemotron embeddings over DOCS_URL. Answer: Nemotron Lightning, streamed. Input check: Nemotron Safety
+// Guard. No dependencies: Node's own http server and fetch. With no settings it is Kilby's own docs agent.
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -8,15 +8,30 @@ const path = require("node:path");
 const PORT = Number(process.env.PORT || 8080);
 const API = (process.env.NVIDIA_API_BASE || "https://integrate.api.nvidia.com/v1").replace(/\/$/, "");
 const KEY = process.env.NVIDIA_API_KEY || "";
-const DOCS_URL = process.env.DOCS_URL || "https://onkilby.com/llms-full.txt";
+// DOCS_URL: one or more addresses (commas or spaces) of the documentation, as Markdown, plain text or an llms-full.txt.
+const DOCS_URLS = (process.env.DOCS_URL || "https://onkilby.com/llms-full.txt").split(/[\s,]+/).filter(Boolean).slice(0, 10);
+// SUBJECT: what the documentation is about, as people call it ("Acme"). SUBJECT_ABOUT: one line saying what it is.
+const SUBJECT = (process.env.SUBJECT || "Kilby").trim().slice(0, 60);
+const IS_KILBY = !process.env.SUBJECT && !process.env.DOCS_URL;
+const ABOUT = (process.env.SUBJECT_ABOUT || (IS_KILBY ? "a platform to run web services, workers, cron jobs and Postgres databases" : "")).trim().slice(0, 300);
+// SUGGESTIONS: up to four questions for the first screen, separated by "|".
+const SUGGESTIONS = (process.env.SUGGESTIONS || "").split("|").map((x) => x.trim()).filter(Boolean).slice(0, 4);
+const MAX_DOC_BYTES = 8 << 20, MAX_PASSAGES = 3000;
+const escHtml = (t) => t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// The page carries the subject and the settings it needs, so it never shows another product's name first.
+const PAGE = Buffer.from(
+  fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8")
+    .replaceAll("{{SUBJECT}}", escHtml(SUBJECT))
+    .replace("/*AGENT*/", "window.AGENT=" + JSON.stringify({ subject: SUBJECT, kilby: IS_KILBY, suggestions: SUGGESTIONS }).replace(/</g, "\\u003c") + ";"),
+);
 const MODELS = {
   chat: process.env.CHAT_MODEL || "nvidia/nemotron-3.5-lightning-30b-a3b",
   embed: process.env.EMBED_MODEL || "nvidia/nemotron-3.5-embed-1b",
   safety: process.env.SAFETY_MODEL || "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
 };
-const PAGE = fs.readFileSync(path.join(__dirname, "public", "index.html"));
 
 let chunks = []; // {title, url, text, vec}
+let titles = []; // the distinct page titles, for the first screen's suggestions
 let indexState = "starting";
 
 async function nv(pathname, body, timeoutMs = 60000) {
@@ -30,24 +45,64 @@ async function nv(pathname, body, timeoutMs = 60000) {
   return res.json();
 }
 
-function split(text) {
-  const out = [];
-  for (const section of text.split(/\n---\n/)) {
-    const url = (section.match(/^Source: (\S+)/m) || [])[1];
-    if (!url) continue;
-    const title = ((section.match(/^# (.+)$/m) || [])[1] || url).trim();
-    const body = section.replace(/^Source: .*$/m, "").trim();
-    let part = "";
-    for (const para of body.split(/\n\n+/)) {
-      if (part && part.length + para.length > 1500) {
-        out.push({ title, url: url.replace(/\.md$/, ""), text: part });
-        part = "";
-      }
-      part += (part ? "\n\n" : "") + para;
+// pieces cuts one page's text into passages of about 1,500 characters, at paragraph ends.
+function pieces(title, url, body, out) {
+  let part = "";
+  for (const para of body.split(/\n\n+/)) {
+    const p = para.length > 4000 ? para.slice(0, 4000) : para;
+    if (part && part.length + p.length > 1500) {
+      out.push({ title, url, text: part });
+      part = "";
     }
-    if (part) out.push({ title, url: url.replace(/\.md$/, ""), text: part });
+    part += (part ? "\n\n" : "") + p;
   }
+  if (part.trim()) out.push({ title, url, text: part });
+}
+
+// plain turns an HTML page into text: good enough to read documentation, not a browser.
+function plain(html) {
+  return html
+    .replace(/<(script|style|nav|footer|svg)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (m, n, t) => `\n\n${"#".repeat(Number(n))} ${t.replace(/<[^>]+>/g, "").trim()}\n\n`)
+    .replace(/<(p|div|li|tr|br|section|article|pre)[^>]*>/gi, "\n\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ").replace(/\n\s*\n\s*\n+/g, "\n\n");
+}
+
+// split reads a document. An llms-full.txt (pages separated by "---", each with a "Source: <address>" line) keeps
+// each page's own address; anything else is one page at its address, cut at its headings.
+function split(text, from) {
+  const out = [];
+  if (/^Source: \S+/m.test(text) && /\n---\n/.test(text)) {
+    for (const section of text.split(/\n---\n/)) {
+      const url = (section.match(/^Source: (\S+)/m) || [])[1];
+      if (!url) continue;
+      const title = ((section.match(/^# (.+)$/m) || [])[1] || url).trim();
+      pieces(title, url.replace(/\.md$/, ""), section.replace(/^Source: .*$/m, "").trim(), out);
+    }
+    return out;
+  }
+  if (/^\s*<(!doctype|html)/i.test(text)) text = plain(text);
+  let title = ((text.match(/^#{1,2} (.+)$/m) || [])[1] || new URL(from).hostname).trim(), body = "";
+  for (const line of text.split("\n")) {
+    const h = line.match(/^#{1,2} (.+)$/);
+    if (h) {
+      if (body.trim()) pieces(title, from, body.trim(), out);
+      title = h[1].trim().slice(0, 120);
+      body = "";
+    } else body += line + "\n";
+  }
+  if (body.trim()) pieces(title, from, body.trim(), out);
   return out;
+}
+
+async function download(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(30000), redirect: "follow", headers: { Accept: "text/markdown, text/plain, text/html;q=0.8" } });
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > MAX_DOC_BYTES) throw new Error(`${url} is larger than 8 MB`);
+  return buf.toString("utf8");
 }
 
 function norm(v) {
@@ -63,8 +118,13 @@ async function embed(texts, type) {
 }
 
 async function buildIndex() {
-  const res = await fetch(DOCS_URL, { signal: AbortSignal.timeout(30000) });
-  const parts = split(await res.text());
+  let parts = [];
+  for (const url of DOCS_URLS) {
+    indexState = `reading ${new URL(url).hostname}`;
+    parts.push(...split(await download(url), url));
+  }
+  if (!parts.length) throw new Error("the documentation is empty");
+  if (parts.length > MAX_PASSAGES) parts = parts.slice(0, MAX_PASSAGES);
   const text = (p) => `${p.title}\n\n${p.text}`;
   let skipped = 0;
   for (let i = 0; i < parts.length; i += 32) {
@@ -87,7 +147,8 @@ async function buildIndex() {
   }
   chunks = parts.filter((p) => p.vec);
   indexState = "ready";
-  console.log(`indexed ${chunks.length} passages of ${DOCS_URL} (${skipped} left out by the API's screening)`);
+  titles = [...new Set(chunks.map((c) => c.title))];
+  console.log(`indexed ${chunks.length} passages of ${DOCS_URLS.join(", ")} (${skipped} left out by the API's screening)`);
 }
 
 function top(q, k) {
@@ -118,7 +179,7 @@ async function ask(question) {
   const answer = answerOf(question, t0);
   const [s, a] = await Promise.all([safety, answer]);
   if (s.unsafe) {
-    return { answer: "I can only help with questions about Kilby, and this one was flagged by Nemotron Safety Guard.", sources: [], flagged: true, ms: { safety: s.ms } };
+    return { answer: `I can only help with questions about ${SUBJECT}, and this one was flagged by Nemotron Safety Guard.`, sources: [], flagged: true, ms: { safety: s.ms } };
   }
   return { ...a, ms: { safety: s.ms, ...a.ms } };
 }
@@ -134,7 +195,7 @@ async function answerOf(question, t1) {
       {
         role: "system",
         content:
-          "You answer questions about Kilby, a platform to run web services, workers, cron jobs and Postgres databases. " +
+          `You answer questions about ${SUBJECT}${ABOUT ? ", " + ABOUT : ""}. ` +
           "Use only the documentation passages given. Be concise and concrete. If the passages do not answer, say so. " +
           "Answer in the language of the question. Cite passages as [1], [2].",
       },
@@ -157,7 +218,7 @@ async function answerOf(question, t1) {
 // (a piece of the answer), safety (Nemotron Safety Guard's verdict, in parallel), flagged (the answer is withdrawn),
 // done (timings), error.
 const SYSTEM =
-  "You answer questions about Kilby, a platform to run web services, workers, cron jobs and Postgres databases. " +
+  `You answer questions about ${SUBJECT}${ABOUT ? ", " + ABOUT : ""}. ` +
   "Use only the documentation passages given. Be concise and concrete, and use short Markdown (lists, `code`) when it helps. " +
   "If the passages do not answer, say so. Answer in the language of the question. " +
   "Cite a passage right after the sentence it supports, as [1] or [2][3]; never list citations together at the end.";
@@ -188,7 +249,7 @@ async function chatStream(req, res, question, history) {
       if (closed) return s;
       send("safety", { unsafe: s.unsafe, ms: s.ms, verdict: s.verdict });
       if (s.unsafe) {
-        send("flagged", { message: "I can only help with questions about Kilby, and this one was flagged by Nemotron Safety Guard." });
+        send("flagged", { message: `I can only help with questions about ${SUBJECT}, and this one was flagged by Nemotron Safety Guard.` });
         ctl.abort();
       }
       return s;
@@ -274,7 +335,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" });
     return res.end(PAGE);
   }
-  if (req.method === "GET" && req.url === "/api/info") return send(res, 200, { models: MODELS, index: indexState, passages: chunks.length });
+  if (req.method === "GET" && req.url === "/api/info") {
+    const suggestions = SUGGESTIONS.length ? SUGGESTIONS : IS_KILBY ? [] : titles.slice(0, 4).map((t) => `Tell me about ${t}`);
+    return send(res, 200, { subject: SUBJECT, kilby: IS_KILBY, suggestions, models: MODELS, index: indexState, passages: chunks.length,
+      docs: [...new Set(DOCS_URLS.map((u) => new URL(u).hostname))] });
+  }
   if (req.method === "POST" && ["/api/ask", "/api/answer", "/api/safety", "/api/chat"].includes(req.url)) {
     const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
     if (!allowed(ip)) return send(res, 429, { error: "Too many questions in a minute. Wait a moment." });
