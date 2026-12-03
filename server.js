@@ -150,6 +150,104 @@ async function answerOf(question, t1) {
   return { answer: chat.choices?.[0]?.message?.content || "", sources, flagged: false, ms: { retrieve: t2 - t1, answer: t3 - t2 } };
 }
 
+// --- Streaming chat (Server-Sent Events) -------------------------------------------------------------------------
+// POST /api/chat {question, history}: the answer comes token by token. Events: sources (what was retrieved), token
+// (a piece of the answer), safety (Nemotron Safety Guard's verdict, in parallel), flagged (the answer is withdrawn),
+// done (timings), error.
+const SYSTEM =
+  "You answer questions about Kilby, a platform to run web services, workers, cron jobs and Postgres databases. " +
+  "Use only the documentation passages given. Be concise and concrete, and use short Markdown (lists, `code`) when it helps. " +
+  "If the passages do not answer, say so. Answer in the language of the question. Cite passages as [1], [2].";
+
+function cleanHistory(h) {
+  if (!Array.isArray(h)) return [];
+  return h
+    .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+    .slice(-6)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
+}
+
+async function chatStream(req, res, question, history) {
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    "x-accel-buffering": "no",
+    connection: "keep-alive",
+  });
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const ctl = new AbortController();
+  let closed = false;
+  req.on("close", () => { closed = true; ctl.abort(); });
+  const t0 = Date.now();
+
+  const safety = safetyOf(question)
+    .then((s) => {
+      if (closed) return s;
+      send("safety", { unsafe: s.unsafe, ms: s.ms, verdict: s.verdict });
+      if (s.unsafe) {
+        send("flagged", { message: "I can only help with questions about Kilby, and this one was flagged by Nemotron Safety Guard." });
+        ctl.abort();
+      }
+      return s;
+    })
+    .catch(() => (closed ? null : send("safety", { unsafe: false, ms: Date.now() - t0, error: true })));
+
+  try {
+    const lastUser = [...history].reverse().find((m) => m.role === "user");
+    const [qv] = await embed([lastUser ? `${lastUser.content}\n${question}` : question], "query");
+    const hits = top(qv, 5);
+    const t1 = Date.now();
+    const seen = new Set();
+    const sources = hits.map((h) => ({ title: h.c.title, url: h.c.url })).filter((x) => !seen.has(x.url) && seen.add(x.url));
+    send("sources", { sources, ms: t1 - t0 });
+    const context = hits.map((h, i) => `[${i + 1}] ${h.c.title} (${h.c.url})\n${h.c.text}`).join("\n\n");
+    const r = await fetch(API + "/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        model: MODELS.chat,
+        messages: [{ role: "system", content: SYSTEM }, ...history, { role: "user", content: `Documentation passages:\n\n${context}\n\nQuestion: ${question}` }],
+        max_tokens: 900,
+        temperature: 0.2,
+        stream: true,
+        stream_options: { include_usage: true },
+        chat_template_kwargs: { enable_thinking: false },
+      }),
+      signal: ctl.signal,
+    });
+    if (!r.ok) throw new Error(`NVIDIA API answered ${r.status}`);
+    let first = 0, tokens = 0, buf = "";
+    const dec = new TextDecoder();
+    for await (const chunk of r.body) {
+      buf += dec.decode(chunk, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]") continue;
+        let d;
+        try { d = JSON.parse(payload); } catch { continue; }
+        const t = d.choices?.[0]?.delta?.content;
+        if (t) {
+          if (!first) first = Date.now();
+          send("token", { t });
+        }
+        if (d.usage?.completion_tokens) tokens = d.usage.completion_tokens;
+      }
+    }
+    const end = Date.now();
+    const gen = first ? (end - first) / 1000 : 0;
+    send("done", { retrieve_ms: t1 - t0, ttft_ms: first ? first - t0 : null, total_ms: end - t0, tokens, tps: tokens && gen > 0 ? Math.round(tokens / gen) : null, model: MODELS.chat });
+    await safety;
+  } catch (e) {
+    if (!closed && e.name !== "AbortError") send("error", { message: "The NVIDIA API did not answer. Try again." });
+    if (e.name !== "AbortError") console.error("chat:", e.message);
+  }
+  if (!closed) res.end();
+}
+
 // A small brake per address, so a public demo cannot spend the key.
 const hits = new Map();
 function allowed(ip) {
@@ -173,23 +271,26 @@ const server = http.createServer(async (req, res) => {
     return res.end(PAGE);
   }
   if (req.method === "GET" && req.url === "/api/info") return send(res, 200, { models: MODELS, index: indexState, passages: chunks.length });
-  if (req.method === "POST" && ["/api/ask", "/api/answer", "/api/safety"].includes(req.url)) {
+  if (req.method === "POST" && ["/api/ask", "/api/answer", "/api/safety", "/api/chat"].includes(req.url)) {
     const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
     if (!allowed(ip)) return send(res, 429, { error: "Too many questions in a minute. Wait a moment." });
     if (indexState !== "ready") return send(res, 503, { error: `The documentation is still being indexed (${indexState}).` });
     let raw = "";
     for await (const c of req) {
       raw += c;
-      if (raw.length > 4000) return send(res, 413, { error: "The question is too long." });
+      if (raw.length > 20000) return send(res, 413, { error: "The question is too long." });
     }
-    let q = "";
+    let q = "", history = [];
     try {
-      q = String(JSON.parse(raw).question || "").trim();
+      const body = JSON.parse(raw);
+      q = String(body.question || "").trim();
+      history = cleanHistory(body.history);
     } catch {
       return send(res, 400, { error: "Send JSON: {\"question\": \"…\"}" });
     }
     if (!q || q.length > 500) return send(res, 400, { error: "Ask a question of 1 to 500 characters." });
     try {
+      if (req.url === "/api/chat") return await chatStream(req, res, q, history);
       if (req.url === "/api/safety") return send(res, 200, await safetyOf(q));
       if (req.url === "/api/answer") return send(res, 200, { ...(await answerOf(q, Date.now())), models: MODELS });
       return send(res, 200, { ...(await ask(q)), models: MODELS });
