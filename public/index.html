@@ -21,7 +21,7 @@
   }
   * { box-sizing:border-box; }
   html, body { height:100%; overflow-x:hidden; }
-  body { margin:0; background:var(--bg); color:var(--ink); font:15.5px/1.6 -apple-system, "Inter", "Segoe UI", system-ui, sans-serif;
+  body { touch-action:manipulation; margin:0; background:var(--bg); color:var(--ink); font:15.5px/1.6 -apple-system, "Inter", "Segoe UI", system-ui, sans-serif;
     display:flex; flex-direction:column; -webkit-font-smoothing:antialiased; }
   a { color:inherit; }
   header { position:sticky; top:0; z-index:5; backdrop-filter:saturate(1.4) blur(10px); background:color-mix(in srgb, var(--bg) 82%, transparent);
@@ -53,7 +53,8 @@
   .card b { display:block; font-size:14.5px; margin-bottom:2px; }
   .card span { color:var(--muted); font-size:13px; }
   @media (max-width:600px) { .cards { grid-template-columns:1fr; } .hero { padding-top:5vh; } }
-  .msg { display:flex; gap:12px; margin:22px 0; animation:in .18s ease-out; }
+  .msg { display:flex; gap:12px; margin:22px 0; animation:in .18s ease-out; scroll-margin-top:72px; }
+  .msg.latest { min-height:calc(100dvh - 240px); }
   @keyframes in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
   .msg.user { justify-content:flex-end; }
   .bubble { background:var(--user); color:var(--user-ink); padding:10px 15px; border-radius:18px 18px 4px 18px; max-width:80%; white-space:pre-wrap; word-wrap:break-word; }
@@ -237,12 +238,15 @@ async function ask(q) {
   q = (q || "").trim(); if (!q || busy) return;
   $("hero")?.remove();
   input.value = ""; grow();
+  if (matchMedia("(pointer: coarse)").matches) input.blur(); // on a phone the keyboard would cover the answer
   addUser(q);
-  const el = addAssistant(); toBottom(true);
+  thread.querySelectorAll(".msg.latest").forEach(x => x.classList.remove("latest"));
+  const el = addAssistant(); el.classList.add("latest");
+  requestAnimationFrame(() => el.previousElementSibling?.scrollIntoView({ behavior: "smooth", block: "start" }));
   const mdEl = el.querySelector(".md"), srcEl = el.querySelector(".sources"), meta = el.querySelector(".meta"), safetyEl = el.querySelector(".safety");
   const ctl = new AbortController(); setBusy(ctl);
   let text = "", sources = [], flagged = false, raf = 0, finished = false, turn = null;
-  const render = () => { raf = 0; if (finished) return; mdEl.innerHTML = md(text, sources); mdEl.classList.add("cursor"); toBottom(); };
+  const render = () => { raf = 0; if (finished) return; mdEl.innerHTML = md(text, sources); mdEl.classList.add("cursor"); };
   // The answer is done when its last token comes; Safety Guard's verdict may come after it and can still withdraw it.
   const finish = () => {
     if (finished) return; finished = true;
@@ -255,8 +259,8 @@ async function ask(q) {
       copy.onclick = () => navigator.clipboard?.writeText(text).then(() => { copy.textContent = "Copied"; setTimeout(() => copy.textContent = "Copy", 1200); });
       meta.prepend(copy);
     }
-    if (busy === ctl) { setBusy(null); input.focus(); }
-    toBottom();
+    // No input.focus() here: on a phone it opens the keyboard over the answer being read.
+    if (busy === ctl) setBusy(null);
   };
   try {
     const r = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" },
