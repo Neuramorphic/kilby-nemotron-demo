@@ -1,0 +1,13 @@
+{
+  "name": "kilby-nemotron-demo",
+  "version": "1.0.0",
+  "description": "An assistant for Kilby's documentation, running on Kilby, powered by NVIDIA Nemotron models.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kilby Docs Agent · NVIDIA Nemotron</title>
+<style>
+  :root { --ink:#0a0a0a; --paper:#fafaf7; --lime:#b1e227; --muted:#6b6b66; --line:#e6e6e0; --card:#ffffff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.55 -apple-system, "Inter", system-ui, sans-serif; color:var(--ink); background:var(--paper); }
+  header { background:var(--ink); color:#fff; padding:28px 20px 24px; }
+  .wrap { max-width:820px; margin:0 auto; }
+  .brand { display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:-.02em; font-size:20px; }
+  .brand i { display:inline-block; width:10px; height:10px; background:var(--lime); }
+  h1 { font-size:30px; letter-spacing:-.03em; margin:18px 0 6px; }
+  .sub { color:#cfcfc8; margin:0; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+  .chip { border:1px solid #3a3a36; border-radius:999px; padding:4px 10px; font-size:13px; color:#e8e8e2; }
+  .chip b { color:var(--lime); font-weight:600; }
+  main { padding:24px 20px 60px; }
+  form { display:flex; gap:8px; }
+  input { flex:1; padding:14px 16px; border:1px solid var(--line); border-radius:10px; font:inherit; background:#fff; }
+  input:focus { outline:2px solid var(--lime); border-color:var(--ink); }
+  button { padding:0 20px; border:0; border-radius:10px; background:var(--ink); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .examples { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 24px; }
+  .examples button { background:#fff; color:var(--ink); border:1px solid var(--line); padding:6px 12px; font-size:14px; font-weight:500; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-top:16px; }
+  .q { font-weight:600; margin-bottom:10px; }
+  .a p { margin:0 0 10px; } .a code { background:#f1f1ec; padding:1px 5px; border-radius:4px; font-size:14px; }
+  .a pre { background:#111; color:#eee; padding:12px; border-radius:8px; overflow:auto; font-size:13px; }
+  .meta { display:flex; flex-wrap:wrap; gap:14px; margin-top:14px; padding-top:12px; border-top:1px solid var(--line); font-size:13px; color:var(--muted); }
+  .meta b { color:var(--ink); font-weight:600; }
+  .sources a { color:var(--ink); }
+  .status { font-size:13px; color:var(--muted); margin-top:8px; }
+  footer { text-align:center; color:var(--muted); font-size:13px; padding:0 20px 40px; }
+  footer a { color:var(--ink); }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand"><span>kilby</span><i></i></div>
+  <h1>Kilby Docs Agent</h1>
+  <p class="sub">Ask anything about Kilby. Answers come from its documentation, with three NVIDIA Nemotron models, served from a Kilby web service.</p>
+  <div class="chips" id="chips"></div>
+</div></header>
+<main><div class="wrap">
+  <form id="f"><input id="q" maxlength="500" placeholder="How do I deploy a Node app from GitHub?" autocomplete="off" autofocus><button id="b">Ask</button></form>
+  <div class="status" id="status"></div>
+  <div class="examples" id="ex"></div>
+  <div id="out"></div>
+</div></main>
+<footer>Running on <a href="https://onkilby.com">Kilby</a> · Powered by NVIDIA Nemotron · <a href="https://github.com/Neuramorphic/kilby-nemotron-demo">Source</a></footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const examples = ["How do I deploy a Node app from GitHub?", "What does a Postgres database cost?", "Can I connect Claude to Kilby?", "¿Cómo agrego mi propio dominio?"];
+for (const e of examples) { const b = document.createElement("button"); b.type = "button"; b.textContent = e; b.onclick = () => { $("q").value = e; go(); }; $("ex").appendChild(b); }
+fetch("/api/info").then(r => r.json()).then(i => {
+  const names = { safety: "Safety", embed: "Retrieval", chat: "Answer" };
+  for (const k of ["safety", "embed", "chat"]) { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = `<b>${names[k]}</b> ${i.models[k]}`; $("chips").appendChild(c); }
+  $("status").textContent = i.index === "ready" ? `${i.passages} passages of the documentation indexed with Nemotron embeddings.` : `Documentation: ${i.index}`;
+});
+function esc(s) { return s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function md(s, sources) {
+  const blocks = esc(s).split(/\n{2,}/).map(b => {
+    if (/^```/.test(b)) return "<pre>" + b.replace(/^```\w*\n?|```$/g, "") + "</pre>";
+    if (/^(\s*[-*] .+\n?)+$/.test(b)) return "<ul>" + b.trim().split(/\n/).map(l => "<li>" + l.replace(/^\s*[-*] /, "") + "</li>").join("") + "</ul>";
+    if (/^(\s*\d+\. .+\n?)+$/.test(b)) return "<ol>" + b.trim().split(/\n/).map(l => "<li>" + l.replace(/^\s*\d+\. /, "") + "</li>").join("") + "</ol>";
+    return "<p>" + b.replace(/\n/g, "<br>") + "</p>";
+  }).join("");
+  return blocks.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\[(\d)\]/g, (m, n) => sources[n - 1] ? `<a href="${sources[n - 1].url}" target="_blank" rel="noopener">[${n}]</a>` : m);
+}
+async function go(ev) {
+  if (ev) ev.preventDefault();
+  const q = $("q").value.trim(); if (!q) return;
+  $("b").disabled = true; $("b").textContent = "…";
+  const card = document.createElement("div"); card.className = "card";
+  card.innerHTML = `<div class="q">${esc(q)}</div><div class="a">Thinking with Nemotron…</div><div class="meta"><span class="safe"><b>Safety</b> Nemotron Safety Guard is checking the question…</span></div>`;
+  $("out").prepend(card);
+  const post = (url) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question: q }) }).then(async r => ({ ok: r.ok, d: await r.json() }));
+  const safety = post("/api/safety"), answer = post("/api/answer");
+  let flagged = false;
+  safety.then(({ ok, d }) => {
+    const el = card.querySelector(".safe");
+    if (!ok) { el.innerHTML = `<b>Safety</b> not checked (${esc(d.error || "error")})`; return; }
+    if (d.unsafe) {
+      flagged = true;
+      card.querySelector(".a").textContent = "I can only help with questions about Kilby, and this one was flagged by Nemotron Safety Guard.";
+      card.querySelectorAll(".meta span:not(.safe)").forEach(s => s.remove());
+      el.innerHTML = `<b>Flagged</b> by Nemotron Safety Guard in ${d.ms} ms`;
+    } else el.innerHTML = `<b>Safety</b> passed in ${d.ms} ms`;
+  }).catch(() => { card.querySelector(".safe").innerHTML = "<b>Safety</b> not checked"; });
+  try {
+    const { ok, d } = await answer;
+    if (flagged) return;
+    if (!ok) { card.querySelector(".a").textContent = d.error || "Something went wrong."; return; }
+    const src = d.sources || [], ms = d.ms || {};
+    card.querySelector(".a").innerHTML = md(d.answer, src);
+    const meta = card.querySelector(".meta");
+    meta.insertAdjacentHTML("beforeend", `<span><b>Retrieval</b> ${ms.retrieve} ms</span><span><b>Answer</b> ${ms.answer} ms</span>` +
+      (src.length ? `<span class="sources"><b>Sources</b> ${src.map((s, i) => `<a href="${s.url}" target="_blank" rel="noopener">[${i + 1}] ${esc(s.title)}</a>`).join(" · ")}</span>` : ""));
+  } catch { card.querySelector(".a").textContent = "The request failed. Try again."; }
+  finally { $("b").disabled = false; $("b").textContent = "Ask"; }
+}
+$("f").addEventListener("submit", go);
+</script>
+</body>
+</html>

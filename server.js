@@ -1,0 +1,213 @@
+// Kilby Docs Agent: answers questions about Kilby from its documentation, with three NVIDIA Nemotron models.
+// Retrieval: Nemotron embeddings over https://onkilby.com/llms-full.txt. Answer: Nemotron Lightning. Input check:
+// Nemotron Safety Guard. No dependencies: Node's own http server and fetch.
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const PORT = Number(process.env.PORT || 8080);
+const API = (process.env.NVIDIA_API_BASE || "https://integrate.api.nvidia.com/v1").replace(/\/$/, "");
+const KEY = process.env.NVIDIA_API_KEY || "";
+const DOCS_URL = process.env.DOCS_URL || "https://onkilby.com/llms-full.txt";
+const MODELS = {
+  chat: process.env.CHAT_MODEL || "nvidia/nemotron-3.5-lightning-30b-a3b",
+  embed: process.env.EMBED_MODEL || "nvidia/nemotron-3.5-embed-1b",
+  safety: process.env.SAFETY_MODEL || "nvidia/llama-3.1-nemotron-safety-guard-8b-v3",
+};
+const PAGE = fs.readFileSync(path.join(__dirname, "public", "index.html"));
+
+let chunks = []; // {title, url, text, vec}
+let indexState = "starting";
+
+async function nv(pathname, body, timeoutMs = 60000) {
+  const res = await fetch(API + pathname, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${KEY}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`NVIDIA API ${pathname} answered ${res.status}`);
+  return res.json();
+}
+
+function split(text) {
+  const out = [];
+  for (const section of text.split(/\n---\n/)) {
+    const url = (section.match(/^Source: (\S+)/m) || [])[1];
+    if (!url) continue;
+    const title = ((section.match(/^# (.+)$/m) || [])[1] || url).trim();
+    const body = section.replace(/^Source: .*$/m, "").trim();
+    let part = "";
+    for (const para of body.split(/\n\n+/)) {
+      if (part && part.length + para.length > 1500) {
+        out.push({ title, url: url.replace(/\.md$/, ""), text: part });
+        part = "";
+      }
+      part += (part ? "\n\n" : "") + para;
+    }
+    if (part) out.push({ title, url: url.replace(/\.md$/, ""), text: part });
+  }
+  return out;
+}
+
+function norm(v) {
+  let s = 0;
+  for (const x of v) s += x * x;
+  s = Math.sqrt(s) || 1;
+  return Float32Array.from(v, (x) => x / s);
+}
+
+async function embed(texts, type) {
+  const d = await nv("/embeddings", { model: MODELS.embed, input: texts, input_type: type, encoding_format: "float", truncate: "END" });
+  return d.data.sort((a, b) => a.index - b.index).map((e) => norm(e.embedding));
+}
+
+async function buildIndex() {
+  const res = await fetch(DOCS_URL, { signal: AbortSignal.timeout(30000) });
+  const parts = split(await res.text());
+  const text = (p) => `${p.title}\n\n${p.text}`;
+  let skipped = 0;
+  for (let i = 0; i < parts.length; i += 32) {
+    const batch = parts.slice(i, i + 32);
+    try {
+      const vecs = await embed(batch.map(text), "passage");
+      batch.forEach((p, j) => (p.vec = vecs[j]));
+    } catch (e) {
+      // NVIDIA's API screens what it embeds; a passage it refuses (the acceptable use policy names what is not
+      // allowed) is left out, one at a time, and the rest of the batch is indexed.
+      for (const p of batch) {
+        try {
+          [p.vec] = await embed([text(p)], "passage");
+        } catch {
+          skipped++;
+        }
+      }
+    }
+    indexState = `indexing ${Math.min(i + 32, parts.length)}/${parts.length}`;
+  }
+  chunks = parts.filter((p) => p.vec);
+  indexState = "ready";
+  console.log(`indexed ${chunks.length} passages of ${DOCS_URL} (${skipped} left out by the API's screening)`);
+}
+
+function top(q, k) {
+  return chunks
+    .map((c) => {
+      let s = 0;
+      for (let i = 0; i < q.length; i++) s += q[i] * c.vec[i];
+      return { c, s };
+    })
+    .sort((a, b) => b.s - a.s)
+    .slice(0, k);
+}
+
+async function safetyOf(question) {
+  const t0 = Date.now();
+  const d = await nv("/chat/completions", { model: MODELS.safety, messages: [{ role: "user", content: question }], max_tokens: 60 }, 30000);
+  const verdict = d.choices?.[0]?.message?.content || "";
+  return { unsafe: verdict.toLowerCase().includes('"unsafe"'), verdict, ms: Date.now() - t0 };
+}
+
+// /api/ask waits for both. The page asks /api/answer and /api/safety at once, shows the answer as soon as it comes
+// and takes it back if Nemotron Safety Guard flags the question.
+async function ask(question) {
+  const t0 = Date.now();
+  const safety = safetyOf(question);
+  const answer = answerOf(question, t0);
+  const [s, a] = await Promise.all([safety, answer]);
+  if (s.unsafe) {
+    return { answer: "I can only help with questions about Kilby, and this one was flagged by Nemotron Safety Guard.", sources: [], flagged: true, ms: { safety: s.ms } };
+  }
+  return { ...a, ms: { safety: s.ms, ...a.ms } };
+}
+
+async function answerOf(question, t1) {
+  const [qv] = await embed([question], "query");
+  const hits = top(qv, 5);
+  const t2 = Date.now();
+  const context = hits.map((h, i) => `[${i + 1}] ${h.c.title} (${h.c.url})\n${h.c.text}`).join("\n\n");
+  const chat = await nv("/chat/completions", {
+    model: MODELS.chat,
+    messages: [
+      {
+        role: "system",
+        content:
+          "You answer questions about Kilby, a platform to run web services, workers, cron jobs and Postgres databases. " +
+          "Use only the documentation passages given. Be concise and concrete. If the passages do not answer, say so. " +
+          "Answer in the language of the question. Cite passages as [1], [2].",
+      },
+      { role: "user", content: `Documentation passages:\n\n${context}\n\nQuestion: ${question}` },
+    ],
+    max_tokens: 700,
+    temperature: 0.2,
+    chat_template_kwargs: { enable_thinking: false },
+  }, 90000);
+  const t3 = Date.now();
+  const seen = new Set();
+  const sources = hits
+    .map((h) => ({ title: h.c.title, url: h.c.url }))
+    .filter((s) => !seen.has(s.url) && seen.add(s.url));
+  return { answer: chat.choices?.[0]?.message?.content || "", sources, flagged: false, ms: { retrieve: t2 - t1, answer: t3 - t2 } };
+}
+
+// A small brake per address, so a public demo cannot spend the key.
+const hits = new Map();
+function allowed(ip) {
+  const now = Date.now();
+  const list = (hits.get(ip) || []).filter((t) => now - t < 60000);
+  if (list.length >= 16) return false;
+  list.push(now);
+  hits.set(ip, list);
+  return true;
+}
+
+function send(res, status, obj) {
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(JSON.stringify(obj));
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === "/healthz") return send(res, 200, { ok: true, index: indexState });
+  if (req.method === "GET" && (req.url === "/" || req.url.startsWith("/?"))) {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" });
+    return res.end(PAGE);
+  }
+  if (req.method === "GET" && req.url === "/api/info") return send(res, 200, { models: MODELS, index: indexState, passages: chunks.length });
+  if (req.method === "POST" && ["/api/ask", "/api/answer", "/api/safety"].includes(req.url)) {
+    const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
+    if (!allowed(ip)) return send(res, 429, { error: "Too many questions in a minute. Wait a moment." });
+    if (indexState !== "ready") return send(res, 503, { error: `The documentation is still being indexed (${indexState}).` });
+    let raw = "";
+    for await (const c of req) {
+      raw += c;
+      if (raw.length > 4000) return send(res, 413, { error: "The question is too long." });
+    }
+    let q = "";
+    try {
+      q = String(JSON.parse(raw).question || "").trim();
+    } catch {
+      return send(res, 400, { error: "Send JSON: {\"question\": \"…\"}" });
+    }
+    if (!q || q.length > 500) return send(res, 400, { error: "Ask a question of 1 to 500 characters." });
+    try {
+      if (req.url === "/api/safety") return send(res, 200, await safetyOf(q));
+      if (req.url === "/api/answer") return send(res, 200, { ...(await answerOf(q, Date.now())), models: MODELS });
+      return send(res, 200, { ...(await ask(q)), models: MODELS });
+    } catch (e) {
+      console.error("ask:", e.message);
+      return send(res, 502, { error: "The NVIDIA API did not answer in time. Try again." });
+    }
+  }
+  send(res, 404, { error: "Not found" });
+});
+
+server.listen(PORT, () => console.log(`kilby-nemotron-demo listening on port ${PORT}`));
+if (!KEY) {
+  indexState = "no NVIDIA_API_KEY set";
+  console.error("NVIDIA_API_KEY is not set");
+} else {
+  buildIndex().catch((e) => {
+    indexState = "index failed: " + e.message;
+    console.error(indexState);
+  });
+}
